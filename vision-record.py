@@ -12,6 +12,7 @@ import subprocess
 import datetime
 import signal
 import atexit
+import threading
 
 # simple screen casting app.
 # eventually we want the app to show off higher level features using ai along with the hyperspace sensor data.
@@ -32,37 +33,31 @@ def get_screen_resolution():
     root.destroy()
     return width, height
 
-# --- args ---
-parser = argparse.ArgumentParser(description="Hyperspace Vision Recorder")
-parser.add_argument("-s", "--session", required=True, help="session name")
-parser.add_argument("-f", "--movie", action="store_true", help="movie preview mode")
-args = parser.parse_args()
+def update_center_offset():
+    global center_x, center_y
+    global offset_x, offset_y
+    global offset_iter
+    offset_iter += 1
+    if offset_iter > 8:
+        center_x    = random.randint(0,   screen_width)
+        center_y    = random.randint(0,   screen_height)
+        offset_iter = 0
+    offset_x = random.randint(-screen_width  // 4, +screen_width // 4) # distribute in a 16:9 uniform
+    offset_y = random.randint(-screen_height // 4, +screen_height // 4)
+    
+    # lets not prefer the edges, this will bias our accuracy to the bottom of the screen
+    for i in range(8):
+        if center_x + offset_x < 0 or center_x + offset_x > screen_width:
+            offset_x = random.randint(-screen_width  // 4, +screen_width // 4)
+        if center_y + offset_y < 0 or center_y + offset_y > screen_height:
+            offset_y = random.randint(-screen_height  // 4, +screen_height // 4)
+    
+    # constrain offset_x to not go out of bounds
+    if center_x + offset_x < 0: offset_x = -center_x
+    if center_y + offset_y < 0: offset_y = -center_y
+    if center_x + offset_x > screen_width:  offset_x = screen_width - center_x
+    if center_y + offset_y > screen_height: offset_y = screen_height - center_y
 
-movie_mode = args.movie
-session = args.session
-screen_width, screen_height = get_screen_resolution()
-
-# --- config ---
-camera_width, camera_height = 340, 340
-pip_scale = 0.5
-pip_width, pip_height = int(camera_width * pip_scale), int(camera_height * pip_scale)
-pip_pad = 10
-
-# Screen capture config for 720p in lower right
-capture_width, capture_height = 1280, 720
-# Position in lower right
-capture_x = screen_width - capture_width
-capture_y = screen_height - capture_height
-
-window_width = pip_width
-window_height = pip_height * 2 if movie_mode else screen_width
-window_title = "hyperspace:record"
-
-# --- prepare session folder ---
-os.makedirs(f'sessions/{session}', exist_ok=True)
-
-# --- FFmpeg Screen Recording ---
-ffmpeg_process = None
 
 def start_recording():
     global ffmpeg_process
@@ -113,12 +108,12 @@ def stop_recording():
     
     # Gracefully terminate ffmpeg with 'q' command
     try:
-        ffmpeg_process.communicate(input=b'q', timeout=5)
+        ffmpeg_process.communicate(input=b'q', timeout=50)
     except subprocess.TimeoutExpired:
         # If it doesn't respond to 'q', try to terminate it
         ffmpeg_process.terminate()
         try:
-            ffmpeg_process.wait(timeout=5)
+            ffmpeg_process.wait(timeout=50)
         except subprocess.TimeoutExpired:
             # If it still doesn't terminate, kill it
             ffmpeg_process.kill()
@@ -126,13 +121,6 @@ def stop_recording():
     ffmpeg_process = None
     print("Recording stopped")
 
-# Ensure ffmpeg is stopped when program exits
-atexit.register(stop_recording)
-
-# --- audio stream (just for meter, not for recording) ---
-sample_rate = 44100
-stream = sd.InputStream(callback=audio_callback, channels=1, samplerate=sample_rate, blocksize=2048)
-stream.start()
 
 # --- camera class ---
 class Cam:
@@ -170,9 +158,99 @@ class Cam:
         pip_frame = cv2.resize(selected, (pip_width, pip_height))
         return selected, pip_frame
 
-# --- cameras ---
-cam2 = Cam(2)
-cam6 = Cam(6)
+
+
+
+
+def write(id, image):
+    cen_x = center_x / screen_width
+    cen_y = center_y / screen_height
+    off_x = offset_x / screen_width
+    off_y = offset_y / screen_height
+    filename = f"sessions/{session}/f{id}_{session}-{frame_count:04d}_{cen_x + off_x:.4f}_{cen_y + off_y:.4f}.png"
+    cv2.imwrite(filename, image, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    json = filename.replace(".png", ".json")
+    with open(json, 'w') as f:
+        f.write(f'{{"labels":{{"center":[{cen_x:.4f}, {cen_y:.4f}], "offset": [{off_x:.4f}, {off_y:.4f}]}}}}')
+    print(f"saved: {filename}")
+
+
+def write_in_thread(id, data):
+    write(id, data)
+
+
+# --- helper functions ---
+def save_frame(id, img, cx, cy, ox, oy):
+    fname = f"sessions/{session}/f{id}_{session}-{frame_count:04d}_{cx+ox:.4f}_{cy+oy:.4f}.png"
+    cv2.imwrite(fname, img, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    json = fname.replace(".png", ".json")
+    with open(json, 'w') as f:
+        f.write(f'{{"labels":{{"center":[{cx:.4f},{cy:.4f}],"offset":[{ox:.4f},{oy:.4f}]}}}}')
+
+
+
+
+
+
+# --- args ---
+parser = argparse.ArgumentParser(description="Hyperspace Vision Recorder")
+parser.add_argument("-s", "--session", required=True, help="session name")
+parser.add_argument("-f", "--movie", action="store_true", help="movie preview mode")
+args = parser.parse_args()
+
+movie_mode = args.movie
+
+session = args.session
+screen_width, screen_height = get_screen_resolution()
+
+# --- prepare session folder ---
+os.makedirs(f'sessions/{session}', exist_ok=True)
+
+# --- FFmpeg Screen Recording ---
+ffmpeg_process = None
+
+# --- config ---
+camera_width, camera_height = 340, 340
+pip_scale = 0.5
+pip_width, pip_height = int(camera_width * pip_scale), int(camera_height * pip_scale)
+pip_pad = 10
+
+# Screen capture config for 720p in lower right
+capture_width, capture_height = 1280, 720
+# Position in lower right
+capture_x = screen_width - capture_width
+capture_y = screen_height - capture_height
+
+window_width = pip_width
+window_height = pip_height * 2 if movie_mode else screen_width
+window_title = "hyperspace:record"
+
+interval    = 4
+recording   = False
+last_space  = 0
+center_x    = random.randint(0, screen_width)
+center_y    = random.randint(0, screen_height)
+offset_iter = 0
+offset_x    = 0
+offset_y    = 0
+eye_x       = 0
+eye_y       = 0
+orbit_radius = 200  # Distance from the main circle
+orbit_period = 5    # Time in seconds for a full orbit
+
+# Ensure ffmpeg is stopped when program exits
+atexit.register(stop_recording)
+
+zone      = 3
+zone_cm   = [ 10, 30, 50 ]
+z_max     = 50
+eye_x     = -1
+eye_y     = -1
+pcount    = 4
+pindex    = 0
+key       = 0
+eyes_only = True
+
 
 # --- UI ---
 if movie_mode:
@@ -255,19 +333,27 @@ else:
     cv2.namedWindow(window_title, cv2.WND_PROP_FULLSCREEN)
     cv2.setWindowProperty(window_title, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
-# --- helper functions ---
-def save_frame(id, img, cx, cy, ox, oy):
-    fname = f"sessions/{session}/f{id}_{session}-{frame_count:04d}_{cx+ox:.4f}_{cy+oy:.4f}.png"
-    cv2.imwrite(fname, img, [cv2.IMWRITE_PNG_COMPRESSION, 9])
-    json = fname.replace(".png", ".json")
-    with open(json, 'w') as f:
-        f.write(f'{{"labels":{{"center":[{cx:.4f},{cy:.4f}],"offset":[{ox:.4f},{oy:.4f}]}}}}')
+
+
+
+
+
+# --- audio stream (just for meter, not for recording) ---
+sample_rate = 44100
+#stream = sd.InputStream(callback=audio_callback, channels=1, samplerate=sample_rate, blocksize=2048)
+#stream.start()
+
+# --- cameras ---
+cam2 = Cam(2)
+cam6 = Cam(6)
 
 # --- main loop ---
 frame_count = 0
 recording = False
 center_x, center_y = random.randint(0,screen_width), random.randint(0,screen_height)
 offset_x, offset_y = 0, 0
+
+update_center_offset()
 
 while True:
     # capture frames
@@ -296,12 +382,30 @@ while True:
         bg = np.full((screen_height, screen_width), 32, dtype=np.uint8)
         bg[0:pip_height, 0:pip_width] = img2_pip
         bg[pip_height:pip_height*2, 0:pip_width] = img6_pip
+
+        cv2.circle(bg, (center_x, center_y), 32, 160, 1, lineType=cv2.LINE_AA)  # -1 thickness fills the circle
+        cv2.circle(bg, (center_x + offset_x, center_y + offset_y), 4, 255, 1, lineType=cv2.LINE_AA)  # -1 thickness fills the circle
+
         cv2.imshow(window_title, bg)
 
     frame_count += 1
-
+    key          = cv2.waitKey(10) & 0xFF
+    current_ticks = int(time.time() * 1000)  # Current time in milliseconds
+    
     if not movie_mode:
         key = cv2.waitKey(10) & 0xFF
+
+        # Handle spacebar with cooldown
+        if key == 32 and (current_ticks - last_space > 200):
+            #recording = not recording
+            last_space = current_ticks
+            if not recording:
+                print('writing image')
+                write(2, img2)
+                write(6, img6)
+                update_center_offset()
+
+
         if key == 27:  # Escape key
             break
         elif key == ord('r'):  # Press 'r' to toggle recording
@@ -315,12 +419,15 @@ while True:
     else:
         # Short delay to prevent CPU hogging
         time.sleep(0.01)
-        
+
+        if key == 27: break # esc
+
         # Check if window was closed
         try:
             root.update()
         except tk.TclError:
             break
+
 
 # Ensure recording is stopped before exit
 if recording:
@@ -328,4 +435,4 @@ if recording:
 
 if not movie_mode:
     cv2.destroyAllWindows()
-stream.stop()
+#stream.stop()
