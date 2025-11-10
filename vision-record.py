@@ -369,7 +369,7 @@ while True:
         merged[pip_height:pip_height*2, :] = img6_pip
 
         imgtk = ImageTk.PhotoImage(image=Image.fromarray(merged))
-        label.imgtk = imgtk
+        label.imgtk = imgtk12
         label.configure(image=imgtk)
         root.update()
         
