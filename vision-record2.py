@@ -14,12 +14,11 @@ from    tkinter     import Tk
 #from    playsound   import playsound
 import  argparse
 import  sounddevice as sd
-
-# record single plot in animation!
-# this makes far more sense
-# we will need 100,000 images for this
-
-mic_level = 0
+import  glob
+import  subprocess
+import  pyfakewebcam
+import  threading
+import  mss
 
 def audio_callback(indata, frames, time, status):
     if status:
@@ -38,19 +37,13 @@ def get_screen_resolution():
 parser = argparse.ArgumentParser(description="Annotate images with click-based labels.")
 parser.add_argument("-s", "--session",     required=True, help="session data (name of session; as named in cwd/sessions dir)")
 parser.add_argument("-f", "--debug",       action="store_true", help="debug mode (cannot record)")
+parser.add_argument(
+    "-m", "--mode",
+    choices=["annotation", "stream"],
+    default="annotation",
+    help="run in annotation mode (UI) or stream mode (headless camera mode)"
+)
 
-args   = parser.parse_args()
-debug        = args.debug
-screen_width, screen_height = get_screen_resolution()
-# logitech brio is a good device, /dev/video6
-camera_width, camera_height = 340, 340
-title        = "hyperspace:record"
-frame_count  = 0
-pip_scale    = 0.5  # Scale the PiP window to 10% of the background
-pip_pad      = 0.5
-pip_width, pip_height = int(camera_width * pip_scale), int(camera_height * pip_scale)
-pip_x, pip_y = screen_width - pip_width - int(camera_width * pip_pad), screen_height - pip_height - int(camera_width * pip_pad)  # Bottom-right with padding
-session      = args.session
 
 def random_bg_color():
     g = 32 # random.randint(0, 64)
@@ -59,35 +52,6 @@ def random_bg_color():
 def generate_hash_id():
     return ''.join(random.choices(string.ascii_lowercase, k=6))
 
-os.makedirs(f'sessions/{session}', exist_ok=True)
-
-# monitor microphone levels
-sample_rate = 44100  # standard audio sample rate (Hz)
-block_size  = 2048   # number of frames per block
-stream      = sd.InputStream(callback=audio_callback, 
-                        channels=1,
-                        samplerate=sample_rate,
-                        blocksize=block_size)
-stream.start()  # Start listening to the microphone
-
-if not debug:
-    cv2.namedWindow      (title, cv2.WND_PROP_FULLSCREEN)
-    cv2.setWindowProperty(title, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-background = random_bg_color()
-cv2.imshow(title, background)
-
-# rectangle: head here (center of rotation = your eye median); not the lower middle of your brain (who even knows where this is)
-# circle: look at this
-
-zone      = 3
-zone_cm   = [ 10, 30, 50 ]
-z_max     = 50
-eye_x     = -1
-eye_y     = -1
-pcount    = 4
-pindex    = 0
-key       = 0
-eyes_only = True
 
 class cam:
     def __init__(self, device_id):
@@ -140,12 +104,7 @@ class cam:
         pip_frame = cv2.resize(selected, (pip_width, pip_height))
         return selected, pip_frame
 
-cam2      = cam(2) # top
-cam6      = cam(6) # bottom (stOP!.... bottom one!)
-                   # i need glue for this bottom one; or call-upon someone to help me mount it properly.
-selected  = False
-selected2 = None
-selected6 = None
+
 
 ##
 # we want all of this in C with a variable set of cameras that the user must bind;
@@ -160,16 +119,7 @@ selected6 = None
 # 
 ##
 
-interval    = 4
-recording   = False
-last_space  = 0
-center_x    = random.randint(0, screen_width)
-center_y    = random.randint(0, screen_height)
-offset_iter = 0
-offset_x    = 0
-offset_y    = 0
-eye_x          = 0
-eye_y          = 0
+
 
 
 def update_center_offset():
@@ -197,7 +147,6 @@ def update_center_offset():
     if center_x + offset_x > screen_width:  offset_x = screen_width - center_x
     if center_y + offset_y > screen_height: offset_y = screen_height - center_y
 
-update_center_offset()
 
 def write(id, image):
     cen_x = center_x / screen_width
@@ -211,14 +160,151 @@ def write(id, image):
         f.write(f'{{"labels":{{"center":[{cen_x:.4f}, {cen_y:.4f}], "offset": [{off_x:.4f}, {off_y:.4f}]}}}}')
     print(f"saved: {filename}")
 
+
+def write_in_thread(id, data):
+    write(id, data)
+
+
+
+sct = mss.mss()
+monitor = {
+    "top": 0,
+    "left": 0,
+    "width": 1280,
+    "height": 720,
+}
+
+def grab_screen():
+    img = sct.grab(monitor)
+    # BGRA → BGR so 3-channel
+    return np.array(img)[..., :3]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+key = 'x8k3-tthb-y4e7-6mgk-0rdm'
+WIDTH  = 340
+HEIGHT = 680   # 340 * 2
+
+args         = parser.parse_args()
+mode         = args.mode
+debug        = args.debug
+screen_width, screen_height = get_screen_resolution()
+# logitech brio is a good device, /dev/video6
+camera_width, camera_height = 340, 340
+title        = "hyperspace:record"
+frame_count  = 0
+pip_scale    = 0.5  # Scale the PiP window to 10% of the background
+pip_pad      = 0.5
+pip_width, pip_height = int(camera_width * pip_scale), int(camera_height * pip_scale)
+pip_x, pip_y = screen_width - pip_width - int(camera_width * pip_pad), screen_height - pip_height - int(camera_width * pip_pad)  # Bottom-right with padding
+session      = args.session
+
+# create virtual camera writer
+fake = pyfakewebcam.FakeWebcam('/dev/video10', WIDTH, HEIGHT)
+
+os.makedirs(f'sessions/{session}', exist_ok=True)
+
+# monitor microphone levels
+sample_rate = 44100  # standard audio sample rate (Hz)
+block_size  = 2048   # number of frames per block
+stream      = sd.InputStream(callback=audio_callback, 
+                        channels=1,
+                        samplerate=sample_rate,
+                        blocksize=block_size)
+stream.start()  # Start listening to the microphone
+
+# rectangle: head here (center of rotation = your eye median); not the lower middle of your brain (who even knows where this is)
+# circle: look at this
+
+zone      = 3
+zone_cm   = [ 10, 30, 50 ]
+z_max     = 50
+eye_x     = -1
+eye_y     = -1
+pcount    = 4
+pindex    = 0
+key       = 0
+eyes_only = True
+
+if mode == "annotation" and not debug:
+    cv2.namedWindow(title, cv2.WND_PROP_FULLSCREEN)
+    cv2.setWindowProperty(title, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    background = random_bg_color()
+    cv2.imshow(title, background)
+else:
+    background = None
+
+cam2      = cam(2) # top
+cam6      = cam(6) # bottom (stOP!.... bottom one!)
+                   # i need glue for this bottom one; or call-upon someone to help me mount it properly.
+selected  = False
+selected2 = None
+selected6 = None
+
+interval    = 4
+recording   = False
+last_space  = 0
+center_x    = random.randint(0, screen_width)
+center_y    = random.randint(0, screen_height)
+offset_iter = 0
+offset_x    = 0
+offset_y    = 0
+eye_x          = 0
+eye_y          = 0
+
+update_center_offset()
+
 # Define the orbit parameters
 orbit_radius = 200  # Distance from the main circle
 orbit_period = 5    # Time in seconds for a full orbit
 
-import threading
+key = 'x8k3-tthb-y4e7-6mgk-0rdm'
 
-def write_in_thread(id, data):
-    write(id, data)
+W = 1280
+H = 720
+
+# launch ffmpeg
+YOUTUBE_URL = f"rtmp://a.rtmp.youtube.com/live2/{key}"
+ffmpeg = subprocess.Popen([
+    "ffmpeg",
+    "-fflags", "nobuffer",     # don't buffer input
+    "-flush_packets", "1",     # push packets immediately
+    "-flags", "low_delay",
+
+    "-f", "rawvideo",
+    "-pix_fmt", "rgb24",
+    "-s", "1280x720",
+    "-r", "30",
+    "-i", "pipe:0",
+
+    "-c:v", "libx264",
+    "-preset", "veryfast",
+    "-tune", "zerolatency",    # CRITICAL for live
+    "-pix_fmt", "yuv420p",
+    "-g", "30",                # keyframe every second for YouTube
+    "-b:v", "3000k",
+    "-maxrate", "3000k",
+    "-bufsize", "6000k",
+
+    "-f", "flv",
+    "-rtmp_live", "live",
+    YOUTUBE_URL
+], stdin=subprocess.PIPE)
+
+
+time.sleep(2)
 
 while True:
     t = time.time()
@@ -231,26 +317,53 @@ while True:
         threading.Thread(target=write_in_thread, args=(2, selected2), daemon=True).start()
         threading.Thread(target=write_in_thread, args=(6, selected6), daemon=True).start()
 
-    blended_frame = background.copy()
+    #g = 32 # random.randint(0, 64)
+    #f_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
 
-    # indicate which ones are selected, through here if we need
-    selected = True
+    if mode == "annotation":
+        blended_frame = background.copy()
 
-    # camera 2 (top)
-    selected2, pip_frame2 = cam2.read()
-    blended_frame[pip_y-pip_height:pip_y, pip_x:pip_x+pip_width] = pip_frame2
-    # camera 6 (bottom; ... brick, not hit back)
-    selected6, pip_frame6 = cam6.read()
-    blended_frame[pip_y:pip_y+pip_height, pip_x:pip_x+pip_width] = pip_frame6
+        selected2, pip_frame2 = cam2.read()
+        blended_frame[pip_y-pip_height:pip_y, pip_x:pip_x+pip_width] = pip_frame2
 
-    cv2.circle(blended_frame, (center_x, center_y), 32, 160, 1)  # -1 thickness fills the circle
-    cv2.circle(blended_frame, (center_x + offset_x, center_y + offset_y), 4, 255, 1)  # -1 thickness fills the circle
+        selected6, pip_frame6 = cam6.read()
+        blended_frame[pip_y:pip_height+pip_y, pip_x:pip_x+pip_width] = pip_frame6
 
-    cv2.imshow(title, blended_frame)
+        cv2.circle(blended_frame, (center_x, center_y), 32, 160, 1)
+        cv2.circle(blended_frame, (center_x + offset_x, center_y + offset_y), 4, 255, 1)
+
+        cv2.imshow(title, blended_frame)
+    else:
+        selected2, pip2 = cam2.read()
+        selected6, pip6 = cam6.read()
+
+        # stack vertically: 680 x 340
+        stacked = np.vstack((selected2, selected6))
+
+        # convert grayscale → RGB because pyfakewebcam expects 3 channels
+        rgb = np.stack((stacked,)*3, axis=-1)
+
+        fake.schedule_frame(rgb)
+
+        print(f'sent frame {frame_count}')
+
+        
+        if ffmpeg.poll() is not None:
+            print("ffmpeg exited early:", ffmpeg.poll())
+            sys.exit(1)
+
+        #screen = grab_screen()   # shape (720,1280,3)
+        #f_frame[:] = screen
+
+        f_frame2 = np.full((720, 1280, 3), random.randint(0, 64), dtype=np.uint8)
+        ffmpeg.stdin.write(f_frame2.tobytes())
+
     frame_count += 1
-    
+
     #print(f'mic: {mic_level}')
-    key          = cv2.waitKey(10) & 0xFF
+    key = cv2.waitKey(10) & 0xFF if mode == "annotation" else -1
+    
+    
     current_ticks = int(time.time() * 1000)  # Current time in milliseconds
     
     # Handle spacebar with cooldown
@@ -262,6 +375,7 @@ while True:
             write(6, selected6)
             update_center_offset()
 
-    if key == 27: break # esc
+    if mode == "annotation" and key == 27:
+        break
 
 cv2.destroyAllWindows()
