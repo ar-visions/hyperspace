@@ -20,6 +20,39 @@ import  pyfakewebcam
 import  threading
 import  mss
 
+
+def ensure_hyperspace_loopback():
+    # 1. check if /dev/video10 exists
+    if os.path.exists("/dev/video10"):
+        # 2. verify the name is "hyperspace"
+        name_path = "/sys/class/video4linux/video10/name"
+        if os.path.exists(name_path):
+            with open(name_path) as f:
+                if f.read().strip().lower() == "hyperspace":
+                    return "/dev/video10"
+
+    # if here → device missing OR wrong name → create it
+    print("loading v4l2loopback for hyperspace...")
+    subprocess.run([
+        "sudo", "modprobe", "v4l2loopback",
+        "devices=1",
+        "video_nr=10",
+        "card_label=hyperspace",
+        "exclusive_caps=1"
+    ])
+
+    # give the kernel a moment
+    for _ in range(20):
+        time.sleep(0.1)
+        if os.path.exists("/dev/video10"):
+            return "/dev/video10"
+
+    raise RuntimeError("failed to create /dev/video10 hyperspace device")
+
+
+
+
+
 def audio_callback(indata, frames, time, status):
     if status:
         print(status, flush=True)
@@ -27,12 +60,6 @@ def audio_callback(indata, frames, time, status):
     global mic_level
     mic_level = min(1.0, rms * 10)  # Scale it to 0 - 1
 
-def get_screen_resolution():
-    root          = Tk()
-    screen_width  = root.winfo_screenwidth()
-    screen_height = root.winfo_screenheight()
-    root.destroy()
-    return screen_width, screen_height
 
 parser = argparse.ArgumentParser(description="Annotate images with click-based labels.")
 parser.add_argument("-s", "--session",     required=True, help="session data (name of session; as named in cwd/sessions dir)")
@@ -44,9 +71,16 @@ parser.add_argument(
     help="run in annotation mode (UI) or stream mode (headless camera mode)"
 )
 
+root          = Tk()
+screen_width  = root.winfo_screenwidth()
+screen_height = root.winfo_screenheight()
+root.destroy()
+
 
 def random_bg_color():
     g = 32 # random.randint(0, 64)
+    global screen_width
+    global screen_height
     return np.full((screen_height, screen_width), g, dtype=np.uint8)
 
 def generate_hash_id():
@@ -164,43 +198,31 @@ def write(id, image):
 def write_in_thread(id, data):
     write(id, data)
 
-
-
 sct = mss.mss()
+
 monitor = {
     "top": 0,
     "left": 0,
-    "width": 1280,
-    "height": 720,
+    "width": screen_width,
+    "height": screen_height,
 }
 
 def grab_screen():
     img = sct.grab(monitor)
-    # BGRA → BGR so 3-channel
-    return np.array(img)[..., :3]
+    frame = np.array(img)[..., :3]  # BGRA -> BGR
+    frame = cv2.resize(frame, (1280, 720))
+    return frame
 
 
-
-
-
-
-
-
-
-
-
-
-
-
+ensure_hyperspace_loopback()
 
 key = 'x8k3-tthb-y4e7-6mgk-0rdm'
-WIDTH  = 340
-HEIGHT = 680   # 340 * 2
+WIDTH  = 1280
+HEIGHT = 720   # 340 * 2
 
 args         = parser.parse_args()
 mode         = args.mode
 debug        = args.debug
-screen_width, screen_height = get_screen_resolution()
 # logitech brio is a good device, /dev/video6
 camera_width, camera_height = 340, 340
 title        = "hyperspace:record"
@@ -270,34 +292,38 @@ update_center_offset()
 orbit_radius = 200  # Distance from the main circle
 orbit_period = 5    # Time in seconds for a full orbit
 
-key = 'x8k3-tthb-y4e7-6mgk-0rdm'
-
-W = 1280
-H = 720
+key = '7b6z-58qx-dbq5-ceaa-eyrb'
+f_frame2 = None
 
 # launch ffmpeg
 YOUTUBE_URL = f"rtmp://a.rtmp.youtube.com/live2/{key}"
 ffmpeg = subprocess.Popen([
     "ffmpeg",
-    "-fflags", "nobuffer",     # don't buffer input
-    "-flush_packets", "1",     # push packets immediately
+    "-fflags", "nobuffer",
+    "-flush_packets", "1",
     "-flags", "low_delay",
-
     "-f", "rawvideo",
     "-pix_fmt", "rgb24",
-    "-s", "1280x720",
+    "-s", f'{WIDTH}x{HEIGHT}',
     "-r", "30",
     "-i", "pipe:0",
-
+    "-f", "alsa", "-i", "hw:4,0",
+    #"-f", "lavfi",
+    #"-i", "anullsrc=r=44100:cl=stereo",
     "-c:v", "libx264",
     "-preset", "veryfast",
-    "-tune", "zerolatency",    # CRITICAL for live
+    "-tune", "zerolatency",
     "-pix_fmt", "yuv420p",
-    "-g", "30",                # keyframe every second for YouTube
-    "-b:v", "3000k",
-    "-maxrate", "3000k",
+    "-g", "30",
+    "-b:v", "1500k",
+    "-maxrate", "1500k",
     "-bufsize", "6000k",
-
+    "-c:a", "aac",
+    "-b:a", "128k",
+    "-ar", "44100",
+    # Map both streams explicitly
+    "-map", "0:v",
+    "-map", "1:a",
     "-f", "flv",
     "-rtmp_live", "live",
     YOUTUBE_URL
@@ -334,31 +360,32 @@ while True:
 
         cv2.imshow(title, blended_frame)
     else:
+        # read cameras
         selected2, pip2 = cam2.read()
         selected6, pip6 = cam6.read()
 
-        # stack vertically: 680 x 340
+        # stack vertically (680 x 340)
         stacked = np.vstack((selected2, selected6))
+        stacked_rgb = np.stack((stacked,)*3, axis=-1)
 
-        # convert grayscale → RGB because pyfakewebcam expects 3 channels
-        rgb = np.stack((stacked,)*3, axis=-1)
+        # screen capture as background
+        ##if f_frame2 is None or frame_count % 15 == 0:
+        f_frame2 = grab_screen()
+        f_frame2 = cv2.cvtColor(f_frame2, cv2.COLOR_BGR2RGB)
 
-        fake.schedule_frame(rgb)
+        # PiP placement (bottom-right)
+        pip_h, pip_w = stacked_rgb.shape[:2]
+        pos_y = 720 - pip_h - 10
+        pos_x = 1280 - pip_w - 10
 
-        print(f'sent frame {frame_count}')
+        f_frame2[pos_y:pos_y+pip_h, pos_x:pos_x+pip_w] = stacked_rgb
 
-        
-        if ffmpeg.poll() is not None:
-            print("ffmpeg exited early:", ffmpeg.poll())
-            sys.exit(1)
-
-        #screen = grab_screen()   # shape (720,1280,3)
-        #f_frame[:] = screen
-
-        f_frame2 = np.full((720, 1280, 3), random.randint(0, 64), dtype=np.uint8)
+        # send to virtual webcam and ffmpeg
+        fake.schedule_frame(f_frame2)
         ffmpeg.stdin.write(f_frame2.tobytes())
 
     frame_count += 1
+
 
     #print(f'mic: {mic_level}')
     key = cv2.waitKey(10) & 0xFF if mode == "annotation" else -1
