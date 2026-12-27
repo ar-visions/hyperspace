@@ -24,3 +24,18 @@ rubiks*
 *.blend
 *.pyc
 __pycache__
+
+# Local models, recordings and build products
+/hyperspace/models/
+/hyperspace/share/textures/eye/
+/hyperspace/share/textures/head/
+/install/
+/build/
+/checkout/
+/platform/
+*.pt
+*.ptc
+*.h5
+*.npy
+!hyperspace/images/icon.png
+!hyperspace/style/*.css

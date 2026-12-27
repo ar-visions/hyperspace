@@ -1,5 +1,22 @@
 # hyperspace
 
+## Silver apps
+
+Run these commands in this folder with Silver on PATH. The app,
+Hand library and trainer share Silver's existing install. Keep Orbiter
+at `../orbiter` for the app's tray import.
+
+```sh
+silver --build hytrain
+silver --build hyperspace
+silver --test hytrain
+silver --test hyperspace
+```
+
+The trainer adds the vision training files to its own import of
+Silver's AI library. The app and Orbiter run the jobs from
+`hyperspace/train.sh`. Recordings and trained models stay local.
+
 Hyperspace Vision API
 --------------------------------------------------------
 
